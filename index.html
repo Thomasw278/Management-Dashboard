@@ -508,7 +508,7 @@
     <script>
         // ==========================================
         // MASUKKAN URL GOOGLE APPS SCRIPT BARU DI SINI
-        const SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbw_ckqsuetGx8XiPmL2FyHpqfHuynwqdg3Kvo0qaoV8s7OjataHNCMlDzNEkubToBI7/exec'; 
+        const SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbwmTxlGkRT6H6bf5CVhJmRZFg3OuTNBBeoTSSTkV7oRyDvtX27cNmWNnaoxreyCXQrV/exec'; 
         // ==========================================
         
         // Setup Tanggal dan Bulan
@@ -528,7 +528,83 @@
         let debts = JSON.parse(localStorage.getItem('wisnu_debts')) || [];
         let recentTransactions = JSON.parse(localStorage.getItem('wisnu_tx_log')) || [];
         
-        let db = {}; 
+        const DEFAULT_ACCOUNTS = [
+            "BCA",
+            "BRI",
+            "BNI",
+            "Dompet",
+            "ShopeePay",
+            "FlazzPutih",
+            "FlazzBiru",
+            "Seabank"
+        ];
+
+        function createEmptyAccountData() {
+            return {
+                balance: 0,
+                income: new Array(12).fill(0),
+                expense: new Array(12).fill(0)
+            };
+        }
+
+        function sanitizeAccountData(raw) {
+            if (!raw || typeof raw !== 'object') return createEmptyAccountData();
+            const income = Array.isArray(raw.income) && raw.income.length === 12
+                ? raw.income.map(v => Number(v) || 0)
+                : new Array(12).fill(0);
+            const expense = Array.isArray(raw.expense) && raw.expense.length === 12
+                ? raw.expense.map(v => Number(v) || 0)
+                : new Array(12).fill(0);
+            return {
+                balance: Number(raw.balance) || 0,
+                income: income,
+                expense: expense
+            };
+        }
+
+        function normalizeDb(apiDb, sourceLabel) {
+            const source = (apiDb && typeof apiDb === 'object') ? apiDb : {};
+            const normalized = {};
+            const missingAccounts = [];
+
+            DEFAULT_ACCOUNTS.forEach(acc => {
+                if (Object.prototype.hasOwnProperty.call(source, acc)) {
+                    normalized[acc] = sanitizeAccountData(source[acc]);
+                } else {
+                    missingAccounts.push(acc);
+                    normalized[acc] = createEmptyAccountData();
+                }
+            });
+
+            Object.keys(source).forEach(key => {
+                if (!Object.prototype.hasOwnProperty.call(normalized, key)) {
+                    normalized[key] = sanitizeAccountData(source[key]);
+                }
+            });
+
+            if (sourceLabel && missingAccounts.length > 0) {
+                console.warn(
+                    `[WisnuFinance] Akun berikut tidak ditemukan di respons doGet (${sourceLabel}): ${missingAccounts.join(', ')}. ` +
+                    `Menggunakan data fallback (saldo 0). Pastikan nama tab di Spreadsheet sesuai dan Web App Apps Script sudah di-deploy ke versi terbaru.`
+                );
+            }
+
+            return normalized;
+        }
+
+        function toNavId(key) {
+            return 'nav-' + String(key)
+                .trim()
+                .toLowerCase()
+                .replace(/[^a-z0-9_-]+/g, '-')
+                .replace(/^-+|-+$/g, '');
+        }
+
+        function escapeJsSingleQuote(str) {
+            return String(str).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+        }
+
+        let db = normalizeDb({}); 
         let currentSection = 'All'; 
         let myChart = null; 
         let myDonut = null; 
@@ -558,7 +634,7 @@
                         const result = await response.json();
                         
                         if (result.status === "success") {
-                            db = result.data.db || db;
+                            db = normalizeDb(result.data && result.data.db, 'login');
                             recentTransactions = result.data.recentTransactions || recentTransactions;
                             subscriptions = result.data.subscriptions || subscriptions;
                             debts = result.data.debts || debts;
@@ -567,10 +643,15 @@
                             localStorage.setItem('wisnu_tx_log', JSON.stringify(recentTransactions));
                             localStorage.setItem('wisnu_subs', JSON.stringify(subscriptions));
                             localStorage.setItem('wisnu_debts', JSON.stringify(debts));
+                        } else {
+                            db = normalizeDb(db, 'login-fallback');
                         }
                     } catch(e) { 
-                        console.warn("Gagal fetch API. Menggunakan data lokal."); 
+                        console.warn("Gagal fetch API. Menggunakan data lokal.", e);
+                        db = normalizeDb(db, 'login-offline');
                     }
+                } else {
+                    db = normalizeDb(db);
                 }
                 finishLogin();
             } else { 
@@ -600,7 +681,7 @@
                 const result = await response.json();
                 
                 if (result.status === "success") {
-                    db = result.data.db || db;
+                    db = normalizeDb(result.data && result.data.db, 'refresh');
                     recentTransactions = result.data.recentTransactions || recentTransactions;
                     subscriptions = result.data.subscriptions || subscriptions;
                     debts = result.data.debts || debts;
@@ -627,11 +708,14 @@
             if (inc === 0 && exp === 0) return;
 
             // 1. Update State Lokal (UI Update)
-            if (db[section]) {
+            if (!db[section]) {
+                db[section] = createEmptyAccountData();
+            }
+            if (mIndex !== -1) {
                 db[section].income[mIndex] += inc; 
                 db[section].expense[mIndex] += exp; 
-                db[section].balance += (inc - exp);
             }
+            db[section].balance += (inc - exp);
             
             // 2. Kirim Pemasukan ke Spreadsheet jika ada
             if (inc > 0) {
@@ -844,43 +928,55 @@
             const nav = document.getElementById('sidebar-nav'); 
             const formSection = document.getElementById('form-section');
             formSection.innerHTML = ''; 
+
+            if (currentSection !== 'All' && !db[currentSection]) {
+                currentSection = 'All';
+            }
+
+            const activeClasses = 'bg-slate-900 dark:bg-teal-600 text-white shadow-md';
+            const inactiveClasses = 'text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white';
             
             let html = `
-                <button onclick="changeSection('All')" id="nav-All" class="nav-item flex-shrink-0 w-auto md:w-full flex items-center justify-between px-5 py-3 rounded-2xl text-sm font-bold transition-all duration-200 bg-slate-900 dark:bg-teal-600 text-white shadow-md whitespace-nowrap">
+                <button onclick="changeSection('All')" id="${toNavId('All')}" class="nav-item flex-shrink-0 w-auto md:w-full flex items-center justify-between px-5 py-3 rounded-2xl text-sm font-bold transition-all duration-200 ${currentSection === 'All' ? activeClasses : inactiveClasses} whitespace-nowrap">
                     Dashboard Utama
                 </button>
             `;
             
             for (let key in db) {
+                const safeKey = escapeJsSingleQuote(key);
+                const isActive = currentSection === key;
                 html += `
-                    <button onclick="changeSection('${key}')" id="nav-${key}" class="nav-item flex-shrink-0 w-auto md:w-full flex items-center justify-between px-5 py-3 rounded-2xl text-sm font-bold transition-all duration-200 text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white whitespace-nowrap">
+                    <button onclick="changeSection('${safeKey}')" id="${toNavId(key)}" class="nav-item flex-shrink-0 w-auto md:w-full flex items-center justify-between px-5 py-3 rounded-2xl text-sm font-bold transition-all duration-200 ${isActive ? activeClasses : inactiveClasses} whitespace-nowrap">
                         ${key}
                     </button>
                 `;
-                formSection.innerHTML += `<option value="${key}">${key}</option>`;
+                const opt = document.createElement('option');
+                opt.value = key;
+                opt.textContent = key;
+                formSection.appendChild(opt);
             }
             nav.innerHTML = html;
         }
 
         function changeSection(sec) {
-            currentSection = sec; 
+            currentSection = (sec === 'All' || db[sec]) ? sec : 'All'; 
             const items = document.querySelectorAll('.nav-item');
             
             items.forEach(item => {
                 item.classList.remove('bg-slate-900', 'dark:bg-teal-600', 'text-white', 'shadow-md'); 
-                item.classList.add('text-slate-500', 'dark:text-slate-400');
+                item.classList.add('text-slate-500', 'dark:text-slate-400', 'hover:bg-slate-100', 'dark:hover:bg-slate-800', 'hover:text-slate-900', 'dark:hover:text-white');
             });
             
-            const activeEl = document.getElementById(`nav-${sec.replace(/\s+/g, '-')}`);
+            const activeEl = document.getElementById(toNavId(currentSection));
             if (activeEl) {
                 activeEl.classList.add('bg-slate-900', 'dark:bg-teal-600', 'text-white', 'shadow-md'); 
-                activeEl.classList.remove('text-slate-500', 'dark:text-slate-400', 'hover:bg-slate-100', 'dark:hover:bg-slate-800');
+                activeEl.classList.remove('text-slate-500', 'dark:text-slate-400', 'hover:bg-slate-100', 'dark:hover:bg-slate-800', 'hover:text-slate-900', 'dark:hover:text-white');
             }
             updateDashboard();
         }
 
         function getAggregatedData() {
-            if (currentSection !== 'All') return db[currentSection];
+            if (currentSection !== 'All') return db[currentSection] || createEmptyAccountData();
             
             let agg = { 
                 balance: 0, 
@@ -1153,7 +1249,7 @@
                     labels: labels, 
                     datasets: [{ 
                         data: dataValues, 
-                        backgroundColor: ['#14b8a6', '#3b82f6', '#6366f1', '#8b5cf6', '#f43f5e', '#f59e0b', '#64748b'], 
+                        backgroundColor: ['#14b8a6', '#3b82f6', '#6366f1', '#8b5cf6', '#f43f5e', '#f59e0b', '#64748b', '#06b6d4'], 
                         borderWidth: 4, 
                         borderColor: document.documentElement.classList.contains('dark') ? '#1e293b' : '#ffffff', 
                         hoverOffset: 4 
